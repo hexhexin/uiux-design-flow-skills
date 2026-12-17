@@ -8,7 +8,8 @@ token 表从配置文件里这样一行注释读取：
 
 这是「对比」不是「评判」：脚本只告诉你稿子里一共用了几种值、哪些不在 token 表里、出现在哪几屏。
 不在表里的值不一定错（代码里也有写死的页面），但每一个都要能在代码里找到出处。
-另外检查：稿子是否依赖在线字体（离线截图会退回系统字体，行高不可信）。
+另外检查：稿子是否依赖在线字体（离线截图会退回系统字体，行高不可信）；
+若 tokens 行有 surface=…，列出「不在表里的底色上放白色圆角卡片」的屏（12-11 加，防自创浅底 + 白卡）。
 """
 import argparse
 import re
@@ -28,15 +29,131 @@ PROPS = {
 
 def load_tokens(config_path):
     text = open(config_path, encoding='utf-8').read()
-    m = re.search(r'<!--\s*tokens:(.*?)-->', text)
+    # 取最后一行：说明文字里提到 "<!-- tokens: ... -->" 时不会被误读
+    found = re.findall(r'<!--\s*tokens:(.*?)-->', text)
+    m = found[-1] if found else None
+    if m and '{{' in m:
+        sys.exit(f'配置文件里的 tokens 行还是模板占位符，没填真实数字：{config_path}\n'
+                 '按 SKILL.md 第 0 步「生成 token 表」从代码里扫出 token 填进去。')
     if not m:
-        sys.exit(f'配置文件里没有 "<!-- tokens: ... -->" 行：{config_path}')
+        sys.exit(f'配置文件里没有 "<!-- tokens: ... -->" 行：{config_path}\n'
+                 '按 SKILL.md 第 0 步「生成 token 表」从代码里扫出 token，写进配置文件 D 组（格式见 config.example.md）。')
     tokens = {}
-    for part in m.group(1).split(';'):
+    for part in m.split(';'):
         if '=' in part:
             k, v = part.split('=', 1)
-            tokens[k.strip()] = {float(x) for x in v.split(',') if x.strip()}
+            k = k.strip()
+            if k == 'surface':
+                tokens[k] = {norm_color(x) for x in v.split(',') if x.strip()}
+            else:
+                tokens[k] = {float(x) for x in v.split(',') if x.strip()}
     return tokens
+
+
+# ---------- 页面底色 / 「浅底 + 白卡」检查（2026-12-11 加） ----------
+# 背景：某份 App 稿的两个列表页在第三步自己加了灰底 / 浅紫底，再放白色圆角卡片、
+# 卡与卡之间留 12 缝，和线上（白画布 + 通栏浅分隔线）对不上，都是操作者看图才发现。
+# 这里只做提醒：找出「白底 + 圆角 + 外边距」的卡片，看它最近一层带底色的祖先是不是 token 里允许承载卡片的底色。
+
+def norm_color(c):
+    c = c.strip().lower()
+    if c in ('white', '#fff'):
+        return '#ffffff'
+    m = re.fullmatch(r'#([0-9a-f]{3})', c)
+    if m:
+        return '#' + ''.join(ch * 2 for ch in m.group(1))
+    return c
+
+
+def parse_bg(decls):
+    """从一串声明里取 background 颜色（只认纯色），没有返回 None。"""
+    for decl in decls.split(';'):
+        if ':' not in decl:
+            continue
+        prop, val = [x.strip().lower() for x in decl.split(':', 1)]
+        if prop in ('background', 'background-color'):
+            val = val.replace('!important', '').strip()
+            m = re.match(r'(#[0-9a-f]{3,8}\b|white|var\(--[\w-]+\))', val)
+            if m:
+                return m.group(1)
+            if val in ('none', 'transparent'):
+                return 'transparent'
+    return None
+
+
+def prop_num(decls, prop):
+    for decl in decls.split(';'):
+        if ':' in decl:
+            k, v = [x.strip() for x in decl.split(':', 1)]
+            if k == prop:
+                n = re.findall(r'(\d*\.?\d+)px', v)
+                return max(map(float, n)) if n else 0.0
+    return None
+
+
+def audit_surfaces(html, tags, spans, allowed):
+    from html.parser import HTMLParser
+    css_vars = dict(re.findall(r'(--[\w-]+)\s*:\s*([^;}]+)', html))
+    resolve = lambda c: norm_color(css_vars.get(c[4:-1], c) if c and c.startswith('var(') else (c or ''))
+    rules = []  # (末段 class 集合, bg, radius, margin)
+    for sm in re.finditer(r'<style>(.*?)</style>', html, flags=re.S):
+        css = re.sub(r'/\*.*?\*/', '', sm.group(1), flags=re.S)
+        for r in re.finditer(r'([^{}]+)\{([^{}]*)\}', css):
+            body = r.group(2)
+            bg, rad, mar = parse_bg(body), prop_num(body, 'border-radius'), prop_num(body, 'margin')
+            if bg is None and rad is None and mar is None:
+                continue
+            for sel in r.group(1).split(','):
+                last = sel.strip().split()[-1] if sel.strip() else ''
+                if ':' in last:
+                    continue
+                cls = set(re.findall(r'\.([\w-]+)', last))
+                if cls:
+                    rules.append((cls, bg, rad, mar))
+
+    def style_of(classes, inline):
+        bg = rad = mar = None
+        for cls, b, r, m in rules:  # 按源码顺序覆盖（不算优先级，够用来提醒）
+            if cls <= classes:
+                bg = b if b is not None else bg
+                rad = r if r is not None else rad
+                mar = m if m is not None else mar
+        if inline:
+            b, r, m = parse_bg(inline), prop_num(inline, 'border-radius'), prop_num(inline, 'margin')
+            bg = b if b is not None else bg
+            rad = r if r is not None else rad
+            mar = m if m is not None else mar
+        return resolve(bg) if bg else None, rad or 0, mar or 0
+
+    VOID = {'br', 'img', 'input', 'hr', 'meta', 'link', 'source', 'path', 'circle', 'rect', 'use', 'line'}
+    hits = defaultdict(set)
+
+    class P(HTMLParser):
+        def __init__(self, base):
+            super().__init__(convert_charrefs=True)
+            self.base, self.stack = base, []
+
+        def handle_starttag(self, tag, attrs):
+            if tag in VOID:
+                return
+            a = dict(attrs)
+            bg, rad, mar = style_of(set((a.get('class') or '').split()), a.get('style'))
+            if bg == '#ffffff' and rad >= 8 and mar > 0:
+                parent = next((b for b in reversed(self.stack) if b and b != 'transparent'), None)
+                if parent and parent != '#ffffff' and parent not in allowed:
+                    line, _ = self.getpos()
+                    pos = self.base + sum(len(x) + 1 for x in self.rawdata.split('\n')[:line - 1])
+                    hits[parent].add(screen_of(html, pos, tags) or '?')
+            self.stack.append(bg)
+
+        def handle_endtag(self, tag):
+            if tag not in VOID and self.stack:
+                self.stack.pop()
+
+    for a_, b_ in spans:
+        p = P(a_)
+        p.feed(html[a_:b_])
+    return hits
 
 
 def numbers(prop, value):
@@ -66,8 +183,12 @@ def main():
 
     tokens = load_tokens(a.config)
     html = open(a.deck, encoding='utf-8').read()
-    tags = [(m.start(), m.group(1).split('·')[0].strip())
-            for m in re.finditer(r'class="frame-tag">([^<]*)', html)]
+    # 屏号：frame-tag 第一段文字；也认 <div class="frame-tag"><span class="zh">B1 名称</span>… 这种双语写法（12-11 补）
+    tags = []
+    for m in re.finditer(r'class="frame-tag"[^>]*>(.{0,200})', html, flags=re.S):
+        txt = re.sub(r'<[^>]+>', ' ', m.group(1)).strip()
+        if txt:
+            tags.append((m.start(), re.split(r'[·\s]', txt, 1)[0]))
 
     used = defaultdict(lambda: defaultdict(set))  # kind -> value -> {出处}
 
@@ -136,6 +257,17 @@ def main():
             where = sorted(off[v])
             more = f' 等 {len(where)} 处' if len(where) > a.top else ''
             print(f'   ✗ {v:g}  ← ' + ' / '.join(where[:a.top]) + more)
+
+    if 'surface' in tokens:
+        hits = audit_surfaces(html, tags, spans, tokens['surface'])
+        print(f'\n## 页面底色：{len(hits)} 种不在 surface 表里的底色上放了白色圆角卡片')
+        for c, where in sorted(hits.items()):
+            where = sorted(where)
+            print(f'   ✗ {c} 底 + 白卡  ← ' + ' / '.join(where[:8]) + (f' 等 {len(where)} 屏' if len(where) > 8 else ''))
+        if hits:
+            print('   线上页面照代码的底色和分隔方式画（多数是白画布 + 通栏浅分隔线）；不许为了「好看」自创浅底 + 白卡。')
+    else:
+        print('\n（配置的 tokens 行没有 surface=…，跳过页面底色检查。按 config.example.md D 组补上。）')
 
     if 'fonts.googleapis.com' in html and '@font-face' not in html:
         print('\n⚠️ 稿子依赖在线字体（Google Fonts）且没有内嵌 @font-face：离线截图会退回系统字体，行高、换行不可信。')

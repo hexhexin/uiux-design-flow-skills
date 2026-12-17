@@ -16,6 +16,7 @@
 每屏的中间 HTML 截完即删，目录里只剩 PNG；看完图由调用方删掉整个目录。
 """
 import argparse
+import json
 import os
 import pathlib
 import re
@@ -24,75 +25,126 @@ import sys
 import tempfile
 
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-# 手机框 384×812 + 外边距；spec 规格图更高，给足空间避免底部被裁。
-WIN_W, WIN_H = 412, 900
-# 后台 / 桌面稿（.desk-shell，画框约 1440 宽）用桌面视口，否则右半边被裁掉。
-DESK_W, DESK_H = 1500, 1000
-# 后台稿里的 .spec-shell 规格图也是桌面宽（约 683），按手机视口截会切掉右半边；表格可能较长，视口加高。
-SPEC_DESK_H = 1600
-DIV_TOK = re.compile(r"<div\b|</div>")
+PAD = 14          # 画框四周留边
+MIN_W = 520       # 无头 Chrome 的窗口再窄就会裁掉右边，截完再裁回实际宽度
+DESK_FULL_W = 1440  # 后台稿常把 1440 宽的页面缩成小图放进稿里，截图时放大回原尺寸才看得清字
+
+# 在原稿里隔离出第 i 屏：不抠 HTML 片段重拼页面，否则外层 class、多个 <style>、脚本填充的内容都会丢。
+ISOLATE_JS = r"""
+<script>
+(function(){
+  var SH='.phone-shell,.spec-shell,.desk-shell', TARGET=__TARGET__;
+  function run(){
+    var all=[].slice.call(document.querySelectorAll('.frame-tag,.phone-shell,.spec-shell,.desk-shell'));
+    var shells=[];
+    all.forEach(function(e){
+      if(e.classList.contains('frame-tag')) shells.push(null);
+      else if(shells.length && !shells[shells.length-1] && !(e.parentElement&&e.parentElement.closest(SH))) shells[shells.length-1]=e;
+    });
+    function fit(e){
+      if(e.classList.contains('desk-shell')&&e.getBoundingClientRect().width<1000)
+        e.style.setProperty('zoom',__DESK__/e.offsetWidth,'important');
+    }
+    if(TARGET<0){
+      shells.forEach(function(e){ if(e) fit(e); });
+      var r=shells.map(function(e){ if(!e) return null; var b=e.getBoundingClientRect(); return [Math.ceil(b.width),Math.ceil(b.height)]; });
+      var o=document.createElement('pre'); o.id='__shots'; o.textContent='@@'+JSON.stringify(r)+'@@'; document.body.appendChild(o);
+      return;
+    }
+    var el=shells[TARGET]; if(!el) return;
+    var st=document.createElement('style');
+    st.textContent='html,body{background:#FAF9FC!important;margin:0!important;padding:0!important;overflow:hidden!important}'
+      +'body{padding:__PAD__px!important}'
+      +'.__hide{display:none!important}'
+      +'.__up{display:block!important;margin:0!important;padding:0!important;border:0!important;background:none!important;'
+      +'box-shadow:none!important;width:max-content!important;max-width:none!important;min-width:0!important;height:auto!important;'
+      +'transform:none!important;position:static!important;overflow:visible!important}';
+    document.head.appendChild(st);
+    fit(el);
+    for(var n=el;n&&n!==document.body;n=n.parentElement){
+      [].forEach.call(n.parentElement.children,function(x){
+        if(x===n||/^(STYLE|SCRIPT|LINK|TEMPLATE)$/.test(x.tagName)) return;
+        if(x.tagName.toLowerCase()==='svg'&&x.querySelector('symbol,defs')) return;
+        x.classList.add('__hide');
+      });
+      if(n!==el) n.classList.add('__up');
+    }
+    window.scrollTo(0,0);
+  }
+  if(document.readyState==='complete') run(); else window.addEventListener('load',run);
+})();
+</script>
+"""
 
 
-def slice_div(src: str, start: int) -> int:
-    """从 start 处的 <div 起按嵌套深度配对，返回闭合 </div> 的结束位置。
+# 屏名三种写法都认：<span class="frame-tag">A1 · 名称</span>（手机稿）、
+# <div class="frame-tag"><b>F1</b>名称</div>（后台稿）、
+# <div class="frame-tag"><span class="zh">A1 名称</span><span class="en">…</span></div>（双语稿）
+TAG_OPEN = re.compile(r'<(span|div) class="frame-tag(?: [^"]*)?">')
+PRIMES = str.maketrans({"′": "p", "'": "p", "’": "p", "″": "pp", "‴": "ppp"})
 
-    不要用非贪婪正则 `<div class="phone-shell">.*?</div></div>` 取整块——
-    屏内任何一处相邻的 `</div></div>` 都会让它提前截断，症状是截图一片空白。
-    """
-    depth = 0
-    for m in DIV_TOK.finditer(src, start):
-        depth += 1 if m.group(0).startswith("<div") else -1
+
+def screen_id(text: str) -> str:
+    """「B1″ · 名称」→ B1pp。提案屏的撇号要保留成字母，否则会和原屏同名、互相覆盖。"""
+    t = text.strip().translate(PRIMES)
+    m = re.match(r"[A-Za-z]*\d+[a-z]*(?![A-Za-z])", t)
+    return m.group(0) if m else re.sub(r"[^A-Za-z0-9]", "", re.split(r"\s*·\s*", t)[0]) or "X"
+
+
+def parse_tag(src: str, m):
+    """→ (屏名, 屏号)。双语稿只取中文那份。"""
+    tok = re.compile(rf"<{m.group(1)}\b|</{m.group(1)}>")
+    depth, end = 0, m.end()
+    for t in tok.finditer(src, m.start()):
+        depth += 1 if not t.group(0).startswith("</") else -1
         if depth == 0:
-            return m.end()
-    raise ValueError(f"div 未闭合，起始偏移 {start}")
+            end = t.start()
+            break
+    raw = re.sub(r'<span class="en">.*?</span>', "", src[m.end():end], flags=re.S)
+    b = re.match(r"\s*<b>([^<]*)</b>(.*)", raw, re.S)
+    if b:
+        raw = f"{b.group(1)} · {b.group(2)}"
+    label = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", raw)).strip()
+    return label, screen_id(label)
 
 
-def extract(src_html: str):
-    """→ [(屏号, 标签, 页面 HTML, (视口宽, 视口高))]，支持 .phone-shell / .spec-shell / .desk-shell。
-
-    稿里只要有 .desk-shell（后台稿），.spec-shell 规格图也用桌面宽截图。
-
-    屏号来源两种写法都认：`<span class="frame-tag">A1 · 名称</span>`（手机稿）
-    与 `<div class="frame-tag"><b>F1</b>名称</div>`（后台稿）。
-    """
-    style = re.search(r"<style>(.*?)</style>", src_html, re.S)
-    defs = re.search(r'(<svg style="display:none".*?</svg>)', src_html, re.S)
-    if not style:
-        sys.exit("找不到 <style> 块，这不像是整合 UI 稿")
-    style, defs = style.group(1), (defs.group(1) if defs else "")
-
-    out = []
-    desk_deck = '<div class="desk-shell">' in src_html
-    tags = list(re.finditer(
-        r'<span class="frame-tag">(.*?)</span>|<div class="frame-tag"><b>([^<]*)</b>(.*?)</div>', src_html, re.S))
-    for k, m in enumerate(tags):
-        raw = m.group(1) if m.group(1) is not None else f"{m.group(2)} · {m.group(3)}"
-        label = re.sub(r"<[^>]+>", "", raw).strip()
-        name = re.sub(r"[^A-Za-z0-9]", "", re.split(r"\s*·\s*", label)[0])
-        stop = tags[k + 1].start() if k + 1 < len(tags) else len(src_html)
-        pos = -1
-        for cls in ('<div class="phone-shell">', '<div class="spec-shell">', '<div class="desk-shell">'):
-            pos = src_html.find(cls, m.end(), stop)
-            if pos >= 0:
-                break
-        if pos < 0:
-            print(f"  ! {name} 没找到 phone-shell / spec-shell / desk-shell，跳过")
-            continue
-        frag = src_html[pos:slice_div(src_html, pos)]
-        page = (
-            '<!doctype html><html><head><meta charset="utf-8"><style>'
-            + style
-            + "\nbody{background:#FAF9FC;margin:0;padding:14px;display:flex}"
-            + "</style></head><body>" + defs + frag + "</body></html>"
-        )
-        if cls == '<div class="desk-shell">':
-            win = (DESK_W, DESK_H)
-        elif cls == '<div class="spec-shell">' and desk_deck:
-            win = (DESK_W, SPEC_DESK_H)
-        else:
-            win = (WIN_W, WIN_H)
-        out.append((name, label, page, win))
+def screens_of(src_html: str):
+    """→ [(屏号, 屏名)]，顺序和页面里 .frame-tag 的顺序一致。"""
+    out, used = [], {}
+    for m in TAG_OPEN.finditer(src_html):
+        label, name = parse_tag(src_html, m)
+        used[name] = used.get(name, 0) + 1
+        if used[name] > 1:
+            print(f"  ! 屏号 {name} 重复，第 {used[name]} 个存成 {name}_{used[name]}")
+            name = f"{name}_{used[name]}"
+        out.append((name, label))
     return out
+
+
+def build(src_html: str, base: str, target: int) -> str:
+    js = (ISOLATE_JS.replace("__TARGET__", str(target)).replace("__PAD__", str(PAD))
+          .replace("__DESK__", str(DESK_FULL_W)))
+    page = re.sub(r"<head([^>]*)>", lambda m: f'<head{m.group(1)}><base href="{base}">', src_html, count=1)
+    if page == src_html:
+        page = f'<base href="{base}">' + page
+    k = page.rfind("</body>")
+    return page[:k] + js + page[k:] if k >= 0 else page + js
+
+
+def chrome(url: str, *args):
+    return subprocess.run(
+        [CHROME, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--virtual-time-budget=4000",
+         "--force-device-scale-factor=2", *args, url],
+        capture_output=True, timeout=180, text=True)
+
+
+def crop(png: str, w: int, h: int):
+    try:
+        from PIL import Image
+    except ImportError:
+        return
+    im = Image.open(png)
+    im.crop((0, 0, min(im.width, w * 2), min(im.height, h * 2))).save(png)
 
 
 def main():
@@ -105,10 +157,13 @@ def main():
     a = ap.parse_args()
 
     src = os.path.abspath(a.html)
-    screens = extract(open(src, encoding="utf-8").read())
+    html = open(src, encoding="utf-8").read()
+    screens = screens_of(html)
+    if not screens:
+        sys.exit('一屏都没认出来：稿里没有 class="frame-tag" 的屏名')
 
     if a.list:
-        for n, label, _, _ in screens:
+        for n, label in screens:
             print(f"  {n:6} {label}")
         return
 
@@ -121,27 +176,37 @@ def main():
     if not os.path.exists(CHROME):
         sys.exit(f"找不到 Chrome：{CHROME}")
 
-    want = set(a.screens) or None
-    done = []
-    for name, label, page, win in screens:
+    want = {screen_id(x) for x in a.screens} or None
+    base = pathlib.Path(os.path.dirname(src)).as_uri() + "/"  # 稿里相对路径的图片才加载得到
+    f = os.path.join(out, "_page.html")
+
+    open(f, "w", encoding="utf-8").write(build(html, base, -1))
+    got = re.search(r"@@(\[.*?\])@@", chrome(f"file://{f}", "--window-size=1600,1000", "--dump-dom").stdout, re.S)
+    sizes = json.loads(got.group(1)) if got else None
+    if sizes is None or len(sizes) != len(screens):
+        os.remove(f)
+        sys.exit(f"量不到画框：源码里 {len(screens)} 个屏名，页面里 {len(sizes or [])} 个，稿件结构可能有问题")
+
+    done, missed = [], []
+    for i, (name, label) in enumerate(screens):
         if want and name not in want:
             continue
-        f = os.path.join(out, f"{name}.html")
+        if not sizes[i] or not sizes[i][1]:
+            missed.append(name)
+            print(f"  ! {name} 屏名后面没有 .phone-shell / .spec-shell / .desk-shell，跳过")
+            continue
+        w, h = sizes[i][0] + PAD * 2, sizes[i][1] + PAD * 2
         png = os.path.join(out, f"{name}.png")
-        # 每屏写在临时目录：补 <base> 指回稿件目录，稿里相对路径的图片（logo / 二维码）才加载得到
-        base = pathlib.Path(os.path.dirname(src)).as_uri() + "/"
-        page = page.replace("<head>", f'<head><base href="{base}">', 1)
-        open(f, "w", encoding="utf-8").write(page)
-        subprocess.run(
-            [CHROME, "--headless=new", "--disable-gpu", "--hide-scrollbars",
-             "--force-device-scale-factor=2", f"--window-size={win[0]},{win[1]}",
-             f"--screenshot={png}", f"file://{f}"],
-            capture_output=True, timeout=120,
-        )
-        os.remove(f)
+        open(f, "w", encoding="utf-8").write(build(html, base, i))
+        chrome(f"file://{f}", f"--window-size={max(w, MIN_W)},{h + 100}", f"--screenshot={png}")
         ok = os.path.exists(png)
+        if ok:
+            crop(png, w, h)
         done.append((name, png, ok))
-        print(f"  {name:6} {'✓' if ok else '✗'} {label[:44]}")
+        print(f"  {name:6} {'✓' if ok else '✗'} {w - PAD * 2}×{h - PAD * 2}  {label[:44]}")
+    os.remove(f)
+    if missed:
+        print(f"! 有 {len(missed)} 屏没截到：{' '.join(missed)}")
 
     if not done:
         sys.exit("没有匹配到任何屏，用 --list 看有哪些屏号")
@@ -160,7 +225,8 @@ def main():
         rows = (len(ims) + cols - 1) // cols
         sheet = Image.new("RGB", (cols * tw, rows * th), "white")
         for k, im in enumerate(ims):
-            sheet.paste(im.resize((tw, th)), ((k % cols) * tw, (k // cols) * th))
+            im.thumbnail((tw, th))
+            sheet.paste(im, ((k % cols) * tw, (k // cols) * th))
         sp = os.path.join(out, "_sheet.png")
         sheet.save(sp)
         print(f"→ {sp}")

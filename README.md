@@ -1,4 +1,4 @@
-# tailtopia-UIUX-skills
+# uiux-design-flow-skills
 
 我自用的 Claude Code UI/UX Skills，外加它依赖的三个第三方 skill，克隆下来即可跑通整套流程。
 
@@ -6,7 +6,7 @@
 
 | Skill | 作用 |
 | --- | --- |
-| [`ui-ux-design-flow`](skills/ui-ux-design-flow/) | UI/UX 设计稿的标准工作流：完整度 → 代码对齐 → 美观 → 核对确认 → 拆页。要求先列全页面/状态清单（含空态、失败态），再对着真实代码补齐，最后才调样式。**这是入口，其余都被它调用。** |
+| [`ui-ux-design-flow`](skills/ui-ux-design-flow/) | UI/UX 设计稿的标准工作流：完整度 → 现状对齐 → 美观 → 独立审稿与核对 → 拆页。先列全页面/状态清单，再从过往定稿的 HTML 稿取现状补齐，然后调样式，最后派一个没参与画稿的 Agent 挑错并核对代码。也管「接手同事交回的 PRD / UI」。**这是入口，其余都被它调用。** |
 | [`ui-mockup-shots`](skills/ui-mockup-shots/) | 把「一页排了 N 个手机框」的整合 UI 稿逐屏截成 PNG，用来肉眼核验图标画错、元素消失、布局溢出这类只有看图才发现的问题。依赖本机 Chrome。 |
 
 ## 第三方依赖（`vendor-skills/`）
@@ -23,8 +23,8 @@
 ## 怎么安装
 
 ```bash
-git clone git@github.com:hexhexin/tailtopia-UIUX-skills.git
-cd tailtopia-UIUX-skills
+git clone git@github.com:hexhexin/uiux-design-flow-skills.git
+cd uiux-design-flow-skills
 
 # 全部装到全局（所有项目生效）
 cp -R skills/* vendor-skills/* ~/.claude/skills/
@@ -43,7 +43,7 @@ cp -R skills/* vendor-skills/* /path/to/your-project/.claude/skills/
 
 ```bash
 # 在每个项目的 .claude/skills/ 下执行，REPO 换成本仓库的实际路径
-REPO=/path/to/tailtopia-UIUX-skills
+REPO=/path/to/uiux-design-flow-skills
 for s in ui-ux-design-flow ui-mockup-shots; do ln -s "$REPO/skills/$s" "$s"; done
 for s in ui-ux-pro-max make-interfaces-feel-better frontend-design; do ln -s "$REPO/vendor-skills/$s" "$s"; done
 ```
@@ -78,13 +78,24 @@ for s in ui-ux-pro-max make-interfaces-feel-better frontend-design; do ln -s "$R
 3. 文案从哪个文件取？
 4. 配色/主题从哪个文件取？
 
-其余 10 项全部走默认值，真正用到且默认不适用时才单独问你。完整清单见
+其余选填项全部走默认值，真正用到且默认不适用时才单独问你。完整清单见
 [`config.example.md`](skills/ui-ux-design-flow/config.example.md)。
 
 这 4 项是硬门槛：**缺任何一项 skill 会停下来问，不会硬着头皮往下画。** 因为没有真实代码
 可对照时，设计稿只能照需求文档的文字瞎编，而这正是本工作流要杜绝的头号问题。
 
 配置文件是本机私有的，不要提交到公开仓库。多个项目各有各的配置，互不影响。
+
+## 2026-12 改了什么（升级前先看）
+
+- **现状从过往 HTML 稿取，不再每次读代码**；代码只在第四步最后核对时读。靠一份「页面基准索引」找到每页该抄哪份稿，有旧稿但没索引时会自动建。
+- **第四步加独立审稿**：自动派一个没参与画稿的 Agent 按 [`reviewer.md`](skills/ui-ux-design-flow/reviewer.md) 挑错。也可以直接说「审一遍稿」单独触发。审稿后又新增屏或改了规则、数字，会再派一次只审改动。不用另外安装，会多用一些额度。
+- **待定问题在对话里问完**，不再写在稿件页头。
+- **接手同事的 PRD / UI**：先讲逻辑、等确认，再审 PRD，最后审 UI。
+- **审阅节奏可选**：默认仍是每步停一次；配置里写「合并」则只停清单和终稿两次。
+- **截图脚本重写**：支持双语屏名、多个样式块、缩小的后台稿、脚本填充的页面；按画框实际尺寸出图；认不出屏会报错，不再静默通过。
+
+旧配置文件不用重填，缺的两项（页面基准索引、审阅节奏）按默认值走。
 
 ## 使用前须知
 
